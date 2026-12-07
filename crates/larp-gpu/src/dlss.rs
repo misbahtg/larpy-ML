@@ -348,7 +348,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first-generation transformer model.
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: the second-generation transformer model, made for Ultra Performance.
+const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second-generation transformer model, made for Performance.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -890,6 +894,23 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// Whether `LARP_DLSS_PRESET` names a preset (then it is used for every mode, as before).
+fn preset_asked() -> bool {
+    std::env::var_os("LARP_DLSS_PRESET").is_some()
+}
+
+/// The preset NVIDIA recommends for a perf-quality value ([`perf_quality`]) when none is asked:
+/// M for Performance, L for Ultra Performance and K for the rest (DLAA, Quality, Balanced). The
+/// second-generation models (L, M) are made for the lower modes and cost the card more than K, so
+/// the modes above them use K.
+fn recommended_preset(quality: i32) -> u32 {
+    match quality {
+        0 => PRESET_M, // MaxPerf
+        3 => PRESET_L, // UltraPerformance
+        _ => PRESET_K, // DLAA, MaxQuality, Balanced, UltraQuality
+    }
+}
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
@@ -1030,7 +1051,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        if preset_asked() { preset_name(preset) } else { "by mode (M, L, K)".to_owned() },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1454,6 +1475,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    // `LARP_DLSS_PRESET` wins; without it, NVIDIA's recommended preset for this mode.
+    let use_preset = if preset_asked() { ngx.preset } else { recommended_preset(quality) };
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1462,7 +1485,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, use_preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1487,7 +1510,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(use_preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1788,7 +1811,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{History, PRESET_K, PRESET_L, PRESET_M, parse_negate_jitter, perf_quality, recommended_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1807,6 +1830,20 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    #[test]
+    fn recommended_preset_follows_the_mode() {
+        // Performance: M; Ultra Performance: L; every mode above: K.
+        assert_eq!(recommended_preset(0), PRESET_M);
+        assert_eq!(recommended_preset(3), PRESET_L);
+        for quality in [1, 2, 4, 5] {
+            assert_eq!(recommended_preset(quality), PRESET_K);
+        }
+        // The title's 1920x1080 output at the render sizes of its Balanced, Quality and Performance modes.
+        assert_eq!(recommended_preset(perf_quality(1120.0 / 1920.0)), PRESET_K);
+        assert_eq!(recommended_preset(perf_quality(1280.0 / 1920.0)), PRESET_K);
+        assert_eq!(recommended_preset(perf_quality(960.0 / 1920.0)), PRESET_M);
     }
 
     #[test]
